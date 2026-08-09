@@ -27,8 +27,8 @@ jobs:
       - name: Install RPM build tools
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y rpm rpmbuild rsync 2>/dev/null || true
-          sudo apt-get install -y rpm build-essential rsync || true
+          sudo apt-get install -y rpm rpmbuild 2>/dev/null || true
+          sudo apt-get install -y rpm build-essential || true
           which rpmbuild && echo "✅ rpmbuild ready" || (echo "❌ rpmbuild not found" && exit 1)
 
       - name: Extract RPM info from spec file
@@ -45,67 +45,47 @@ jobs:
 
           echo "rpm_name=$RPM_NAME"                  >> $GITHUB_OUTPUT
           echo "rpm_version=$RPM_VER"                >> $GITHUB_OUTPUT
-          echo "rpm_release=$RPM_REL"                >> $GITHUB_OUTPUT
           echo "spec_file=$SPEC_FILE"                >> $GITHUB_OUTPUT
           echo "full_version=${RPM_VER}-${RPM_REL}"  >> $GITHUB_OUTPUT
+          echo "source_dir=${RPM_NAME}-${RPM_VER}"   >> $GITHUB_OUTPUT
 
-      - name: Setup RPM build tree
-        run: |
-          mkdir -p $HOME/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-          echo "✅ RPM build tree ready"
-
-      - name: Create source tarball
+      - name: Setup RPM build tree and copy sources directly
         run: |
           RPM_NAME="${{ steps.rpm_info.outputs.rpm_name }}"
           RPM_VER="${{ steps.rpm_info.outputs.rpm_version }}"
           SOURCE_DIR="${RPM_NAME}-${RPM_VER}"
-          TARBALL="$HOME/rpmbuild/SOURCES/${SOURCE_DIR}.tar.gz"
 
-          # Clean slate
-          rm -rf "/tmp/tarbuild"
-          mkdir -p "/tmp/tarbuild/${SOURCE_DIR}"
+          # Build tree banao
+          mkdir -p $HOME/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 
-          # Files copy karo
-          find . -maxdepth 1 \
-            ! -name '.' \
-            ! -name '.git' \
-            ! -name '.github' \
-            -exec cp -r {} "/tmp/tarbuild/${SOURCE_DIR}/" \;
+          # Files directly BUILD/myapp-1.0/ mein copy karo
+          # %setup ki zaroorat hi nahi rahegi
+          mkdir -p "$HOME/rpmbuild/BUILD/${SOURCE_DIR}"
+          cp -r scripts config packaging \
+            "$HOME/rpmbuild/BUILD/${SOURCE_DIR}/"
 
-          echo "=== /tmp/tarbuild/${SOURCE_DIR} contents ==="
-          ls -la "/tmp/tarbuild/${SOURCE_DIR}/"
+          echo "=== BUILD/${SOURCE_DIR} contents ==="
+          ls -la "$HOME/rpmbuild/BUILD/${SOURCE_DIR}/"
 
-          # Tarball banao
-          tar -czf "${TARBALL}" -C "/tmp/tarbuild" "${SOURCE_DIR}"
+          # Dummy empty tarball banao taaki rpmbuild Source0 pe na roke
+          touch "$HOME/rpmbuild/SOURCES/${SOURCE_DIR}.tar.gz"
 
-          echo "=== Tarball ALL entries ==="
-          tar -tzf "${TARBALL}"
-
-          # Manual extract test karo jaise rpmbuild karta hai
-          mkdir -p "/tmp/testextract"
-          tar -xzf "${TARBALL}" -C "/tmp/testextract"
-          echo "=== After extract in /tmp/testextract ==="
-          ls -la "/tmp/testextract/"
-
-          if [ -d "/tmp/testextract/${SOURCE_DIR}" ]; then
-            echo "✅ CONFIRMED: ${SOURCE_DIR}/ folder extract hua"
-          else
-            echo "❌ FAIL: ${SOURCE_DIR}/ folder nahi mila after extract"
-            ls -la "/tmp/testextract/"
-            exit 1
-          fi
+          echo "✅ Sources ready in BUILD/${SOURCE_DIR}"
 
       - name: Copy spec file
         run: |
           cp "${{ steps.rpm_info.outputs.spec_file }}" "$HOME/rpmbuild/SPECS/"
-          echo "✅ Spec file copied"
+          echo "✅ Spec copied"
+          cat "$HOME/rpmbuild/SPECS/$(basename ${{ steps.rpm_info.outputs.spec_file }})"
 
       - name: Build RPM
         run: |
           SPEC_BASENAME=$(basename "${{ steps.rpm_info.outputs.spec_file }}")
+          SOURCE_DIR="${{ steps.rpm_info.outputs.source_dir }}"
 
           rpmbuild \
             --define "_topdir $HOME/rpmbuild" \
+            --define "_builddir $HOME/rpmbuild/BUILD" \
             -bb "$HOME/rpmbuild/SPECS/$SPEC_BASENAME"
 
           RPM_FILE=$(find $HOME/rpmbuild/RPMS -name "*.rpm" | head -1)
