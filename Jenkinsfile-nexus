@@ -1,0 +1,324 @@
+pipeline {
+    agent any
+
+    environment {
+        GITHUB_REPO = 'anup289/imagetesting'
+        IMAGE_TAG   = 'latest'
+
+        WORK_DIR    = "/tmp/rpm-work-${BUILD_NUMBER}"
+
+        NEXUS_URL   = 'http://172.17.0.2:30081'
+        NEXUS_REPO  = 'omnistore-rpm'
+    }
+
+    stages {
+
+        // ============================================================
+        // 1. Download RPM from GHCR
+        // ============================================================
+        stage('1. Download RPM from GHCR') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'github-credentials',
+                        usernameVariable: 'GIT_USER',
+                        passwordVariable: 'GIT_TOKEN'
+                    )
+                ]) {
+                    sh '''#!/bin/bash
+                        set -e
+
+                        echo "=========================================="
+                        echo " Download RPM from GHCR"
+                        echo "=========================================="
+
+                        rm -rf "${WORK_DIR}"
+                        mkdir -p "${WORK_DIR}/rpm"
+
+                        echo "Repository : ${GITHUB_REPO}"
+                        echo "Image Tag  : ${IMAGE_TAG}"
+
+                        # ------------------------------------------------
+                        # Step 1: Get GHCR authentication token
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 1: Getting GHCR Token ==="
+
+                        TOKEN=$(curl -s \
+                            -u "${GIT_USER}:${GIT_TOKEN}" \
+                            "https://ghcr.io/token?scope=repository:${GITHUB_REPO}:pull" \
+                            | grep -o '"token":"[^"]*"' \
+                            | sed 's/"token":"//g;s/"//g')
+
+                        if [ -z "${TOKEN}" ]; then
+                            echo "ERROR: Failed to obtain GHCR token!"
+                            exit 1
+                        fi
+                        echo "GHCR authentication successful."
+
+                        # ------------------------------------------------
+                        # Step 2: Get OCI index manifest
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 2: Getting Image Index ==="
+
+                        curl -s \
+                            -H "Authorization: Bearer ${TOKEN}" \
+                            -H "Accept: application/vnd.oci.image.index.v1+json" \
+                            "https://ghcr.io/v2/${GITHUB_REPO}/manifests/${IMAGE_TAG}" \
+                            -o "${WORK_DIR}/index.json"
+
+                        echo "Index received."
+
+                        # ------------------------------------------------
+                        # Step 3: Find amd64 manifest digest (grep+sed, no python3)
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 3: Finding amd64 Manifest ==="
+
+                        MANIFEST_DIGEST=$(cat "${WORK_DIR}/index.json" \
+                            | tr -d ' \n\r' \
+                            | grep -o '"digest":"sha256:[a-f0-9]*","size":[0-9]*,"platform":{"architecture":"amd64"' \
+                            | grep -o '"digest":"sha256:[a-f0-9]*"' \
+                            | grep -o 'sha256:[a-f0-9]*')
+
+                        if [ -z "${MANIFEST_DIGEST}" ]; then
+                            echo "amd64 nahi mila, pehla digest use kar raha hoon..."
+                            MANIFEST_DIGEST=$(grep -o '"digest":"sha256:[a-f0-9]*"' \
+                                "${WORK_DIR}/index.json" \
+                                | head -1 \
+                                | sed 's/"digest":"//g;s/"//g')
+                        fi
+
+                        echo "amd64 Manifest: ${MANIFEST_DIGEST}"
+
+                        # ------------------------------------------------
+                        # Step 4: Download amd64 manifest
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 4: Getting amd64 Manifest ==="
+
+                        curl -s \
+                            -H "Authorization: Bearer ${TOKEN}" \
+                            -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+                            "https://ghcr.io/v2/${GITHUB_REPO}/manifests/${MANIFEST_DIGEST}" \
+                            -o "${WORK_DIR}/manifest.json"
+
+                        echo "Manifest received."
+
+                        # ------------------------------------------------
+                        # Step 5: Extract layer digests (config skip karo)
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 5: Getting Layer Digests ==="
+
+                        MANIFEST_RAW=$(cat "${WORK_DIR}/manifest.json" | tr -d ' \n\r')
+
+                        CONFIG_DIGEST=$(echo "${MANIFEST_RAW}" \
+                            | grep -o '"config":{"mediaType":"[^"]*","digest":"sha256:[a-f0-9]*"' \
+                            | grep -o 'sha256:[a-f0-9]*')
+
+                        echo "${MANIFEST_RAW}" \
+                            | grep -o '"digest":"sha256:[a-f0-9]*"' \
+                            | sed 's/"digest":"//g;s/"//g' \
+                            | grep -v "${CONFIG_DIGEST}" \
+                            > "${WORK_DIR}/layers.txt"
+
+                        echo "Layers found:"
+                        cat "${WORK_DIR}/layers.txt"
+
+                        # ------------------------------------------------
+                        # Step 6: Download layers and extract RPM
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 6: Downloading Layers ==="
+
+                        while IFS= read -r DIGEST; do
+                            [ -z "${DIGEST}" ] && continue
+
+                            SAFE_DIGEST=$(echo "${DIGEST}" | tr ':' '_')
+                            LAYER_FILE="${WORK_DIR}/layer_${SAFE_DIGEST}.tar.gz"
+
+                            echo ""
+                            echo "Downloading: ${DIGEST}"
+
+                            curl -s -L \
+                                -H "Authorization: Bearer ${TOKEN}" \
+                                "https://ghcr.io/v2/${GITHUB_REPO}/blobs/${DIGEST}" \
+                                -o "${LAYER_FILE}"
+
+                            echo "Size: $(ls -lh ${LAYER_FILE} | awk '{print $5}')"
+
+                            echo "Searching for RPM files..."
+                            tar -tzf "${LAYER_FILE}" 2>/dev/null | grep -E '\.rpm$' || true
+
+                            tar -xzf "${LAYER_FILE}" -C "${WORK_DIR}/rpm/" \
+                                --wildcards "rpm/*.rpm" 2>/dev/null || \
+                            tar -xzf "${LAYER_FILE}" -C "${WORK_DIR}/rpm/" \
+                                --wildcards "*.rpm" 2>/dev/null || true
+
+                        done < "${WORK_DIR}/layers.txt"
+
+                        # ------------------------------------------------
+                        # Step 7: Find RPM file
+                        # ------------------------------------------------
+                        echo ""
+                        echo "=== Step 7: Searching for RPM ==="
+
+                        RPM_FILE=$(find "${WORK_DIR}/rpm" -type f -name "*.rpm" | head -1)
+
+                        if [ -z "${RPM_FILE}" ]; then
+                            echo "ERROR: RPM file not found!"
+                            echo "Extracted files:"
+                            find "${WORK_DIR}/rpm" -type f || true
+                            exit 1
+                        fi
+
+                        echo ""
+                        echo "=========================================="
+                        echo " RPM FOUND"
+                        echo "=========================================="
+                        echo "RPM File: ${RPM_FILE}"
+                        ls -lh "${RPM_FILE}"
+                    '''
+                }
+            }
+        }
+
+
+        // ============================================================
+        // 2. Verify RPM
+        // ============================================================
+        stage('2. Verify RPM') {
+            steps {
+                sh '''#!/bin/bash
+                    set -e
+
+                    echo "=========================================="
+                    echo " Verify RPM"
+                    echo "=========================================="
+
+                    RPM_FILE=$(find "${WORK_DIR}/rpm" -type f -name "*.rpm" | head -1)
+
+                    if [ -z "${RPM_FILE}" ]; then
+                        echo "ERROR: RPM file not found!"
+                        exit 1
+                    fi
+
+                    echo "RPM:"
+                    ls -lh "${RPM_FILE}"
+
+                    echo ""
+                    echo "File information:"
+                    file "${RPM_FILE}" || true
+
+                    if command -v rpm >/dev/null 2>&1; then
+                        echo ""
+                        echo "RPM Package Information:"
+                        rpm -qip "${RPM_FILE}" || true
+                    else
+                        echo "WARNING: rpm command not available."
+                    fi
+                '''
+            }
+        }
+
+
+        // ============================================================
+        // 3. Upload RPM to Nexus
+        // ============================================================
+        stage('3. Push RPM to Nexus') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'nexus-credentials',
+                        usernameVariable: 'NEXUS_USER',
+                        passwordVariable: 'NEXUS_PASS'
+                    )
+                ]) {
+                    sh '''#!/bin/bash
+                        set -e
+
+                        echo "=========================================="
+                        echo " Upload RPM to Nexus"
+                        echo "=========================================="
+
+                        RPM_FILE=$(find "${WORK_DIR}/rpm" -type f -name "*.rpm" | head -1)
+
+                        if [ -z "${RPM_FILE}" ]; then
+                            echo "ERROR: RPM file not found!"
+                            exit 1
+                        fi
+
+                        RPM_FILENAME=$(basename "${RPM_FILE}")
+                        UPLOAD_URL="${NEXUS_URL}/repository/${NEXUS_REPO}/${RPM_FILENAME}"
+
+                        echo "RPM File  : ${RPM_FILENAME}"
+                        echo "Nexus     : ${NEXUS_URL}"
+                        echo "Repository: ${NEXUS_REPO}"
+                        echo "Upload URL: ${UPLOAD_URL}"
+
+                        echo ""
+                        echo "Uploading RPM..."
+
+                        HTTP_STATUS=$(curl -s \
+                            -o "${WORK_DIR}/nexus-response.txt" \
+                            -w "%{http_code}" \
+                            -u "${NEXUS_USER}:${NEXUS_PASS}" \
+                            --upload-file "${RPM_FILE}" \
+                            "${UPLOAD_URL}")
+
+                        echo "HTTP Status: ${HTTP_STATUS}"
+
+                        if echo "${HTTP_STATUS}" | grep -qE "^2"; then
+                            echo ""
+                            echo "=========================================="
+                            echo " SUCCESS"
+                            echo "=========================================="
+                            echo "RPM: ${RPM_FILENAME}"
+                            echo "URL: ${UPLOAD_URL}"
+                        else
+                            echo ""
+                            echo "=========================================="
+                            echo " FAILED"
+                            echo "=========================================="
+                            echo "HTTP Status: ${HTTP_STATUS}"
+                            cat "${WORK_DIR}/nexus-response.txt" || true
+                            exit 1
+                        fi
+                    '''
+                }
+            }
+        }
+    }
+
+
+    // ================================================================
+    // POST ACTIONS
+    // ================================================================
+    post {
+        success {
+            echo """
+            ==========================================
+             Jenkins Pipeline SUCCESS
+            ==========================================
+             RPM extracted from GHCR
+             RPM uploaded to Nexus
+            ==========================================
+            """
+        }
+        failure {
+            echo """
+            ==========================================
+             Jenkins Pipeline FAILED
+            ==========================================
+             Please check the stage logs.
+            ==========================================
+            """
+        }
+        always {
+            sh 'rm -rf "${WORK_DIR}" || true'
+            cleanWs()
+        }
+    }
+}
