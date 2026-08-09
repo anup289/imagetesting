@@ -18,6 +18,7 @@ on:
   push:
     branches:
       - main
+      - master
   workflow_dispatch:   # Manual trigger bhi kar sakte ho
 
 env:
