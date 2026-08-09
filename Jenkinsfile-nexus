@@ -83,7 +83,7 @@ pipeline {
                             | grep -o 'sha256:[a-f0-9]*')
 
                         if [ -z "${MANIFEST_DIGEST}" ]; then
-                            echo "amd64 nahi mila, pehla digest use kar raha hoon..."
+                            echo "amd64 not found, using first available digest..."
                             MANIFEST_DIGEST=$(grep -o '"digest":"sha256:[a-f0-9]*"' \
                                 "${WORK_DIR}/index.json" \
                                 | head -1 \
@@ -107,7 +107,7 @@ pipeline {
                         echo "Manifest received."
 
                         # ------------------------------------------------
-                        # Step 5: Extract layer digests (config skip karo)
+                        # Step 5: Extract layer digests (skip config digest)
                         # ------------------------------------------------
                         echo ""
                         echo "=== Step 5: Getting Layer Digests ==="
