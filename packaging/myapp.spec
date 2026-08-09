@@ -14,10 +14,10 @@ Ye ek sample application hai jo RPM pipeline test karne ke liye bani hai.
 GitHub Actions se build hoti hai aur GHCR mein store hoti hai.
 
 %prep
-%setup -q -n %{name}-%{version}
+%autosetup -n %{name}-%{version}
 
 %build
-echo "Build step chal raha hai..."
+echo "Build step..."
 
 %install
 mkdir -p %{buildroot}/usr/local/bin

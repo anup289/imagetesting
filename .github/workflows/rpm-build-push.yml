@@ -61,37 +61,37 @@ jobs:
           SOURCE_DIR="${RPM_NAME}-${RPM_VER}"
           TARBALL="$HOME/rpmbuild/SOURCES/${SOURCE_DIR}.tar.gz"
 
-          echo "=== Creating source dir: /tmp/${SOURCE_DIR} ==="
-
           # Clean slate
-          rm -rf "/tmp/${SOURCE_DIR}"
-          mkdir -p "/tmp/${SOURCE_DIR}"
+          rm -rf "/tmp/tarbuild"
+          mkdir -p "/tmp/tarbuild/${SOURCE_DIR}"
 
-          # Copy everything EXCEPT .git and .github
+          # Files copy karo
           find . -maxdepth 1 \
             ! -name '.' \
             ! -name '.git' \
             ! -name '.github' \
-            -exec cp -r {} "/tmp/${SOURCE_DIR}/" \;
+            -exec cp -r {} "/tmp/tarbuild/${SOURCE_DIR}/" \;
 
-          echo "=== Contents of /tmp/${SOURCE_DIR} ==="
-          ls -la "/tmp/${SOURCE_DIR}/"
+          echo "=== /tmp/tarbuild/${SOURCE_DIR} contents ==="
+          ls -la "/tmp/tarbuild/${SOURCE_DIR}/"
 
-          # Tarball: -C /tmp taaki andar ${SOURCE_DIR}/ folder ho
-          tar -czf "${TARBALL}" -C /tmp "${SOURCE_DIR}"
+          # Tarball banao
+          tar -czf "${TARBALL}" -C "/tmp/tarbuild" "${SOURCE_DIR}"
 
-          echo "=== Tarball top 10 entries ==="
-          tar -tzf "${TARBALL}" | head -10
+          echo "=== Tarball ALL entries ==="
+          tar -tzf "${TARBALL}"
 
-          # Strict verify
-          FIRST=$(tar -tzf "${TARBALL}" | head -1)
-          echo "First entry in tarball: [${FIRST}]"
-          EXPECTED="${SOURCE_DIR}/"
+          # Manual extract test karo jaise rpmbuild karta hai
+          mkdir -p "/tmp/testextract"
+          tar -xzf "${TARBALL}" -C "/tmp/testextract"
+          echo "=== After extract in /tmp/testextract ==="
+          ls -la "/tmp/testextract/"
 
-          if [ "${FIRST}" = "${EXPECTED}" ]; then
-            echo "✅ Tarball OK: first entry is ${EXPECTED}"
+          if [ -d "/tmp/testextract/${SOURCE_DIR}" ]; then
+            echo "✅ CONFIRMED: ${SOURCE_DIR}/ folder extract hua"
           else
-            echo "❌ FAIL: expected [${EXPECTED}] but got [${FIRST}]"
+            echo "❌ FAIL: ${SOURCE_DIR}/ folder nahi mila after extract"
+            ls -la "/tmp/testextract/"
             exit 1
           fi
 
