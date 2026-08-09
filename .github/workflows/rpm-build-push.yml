@@ -59,17 +59,12 @@ jobs:
           mkdir -p $HOME/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 
           # Files directly BUILD/myapp-1.0/ mein copy karo
-          # %setup ki zaroorat hi nahi rahegi
           mkdir -p "$HOME/rpmbuild/BUILD/${SOURCE_DIR}"
           cp -r scripts config packaging \
             "$HOME/rpmbuild/BUILD/${SOURCE_DIR}/"
 
           echo "=== BUILD/${SOURCE_DIR} contents ==="
           ls -la "$HOME/rpmbuild/BUILD/${SOURCE_DIR}/"
-
-          # Dummy empty tarball banao taaki rpmbuild Source0 pe na roke
-          touch "$HOME/rpmbuild/SOURCES/${SOURCE_DIR}.tar.gz"
-
           echo "✅ Sources ready in BUILD/${SOURCE_DIR}"
 
       - name: Copy spec file

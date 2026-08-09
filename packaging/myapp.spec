@@ -4,9 +4,6 @@ Release:        1%{?dist}
 Summary:        My Sample Application
 
 License:        MIT
-URL:            https://github.com/%{name}
-Source0:        %{name}-%{version}.tar.gz
-
 BuildArch:      noarch
 
 %description
@@ -14,7 +11,7 @@ Ye ek sample application hai jo RPM pipeline test karne ke liye bani hai.
 GitHub Actions se build hoti hai aur GHCR mein store hoti hai.
 
 %prep
-# Sources directly BUILD dir mein hain - koi extract nahi chahiye
+# kuch nahi - sources BUILD dir mein pehle se hain
 
 %build
 echo "Build step..."
