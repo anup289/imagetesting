@@ -1,29 +1,13 @@
-# =============================================================
-# .github/workflows/rpm-build-push.yml
-#
-# Kaam:
-#   1. GitHub se source code lo
-#   2. RPM build karo (rpmbuild)
-#   3. RPM ko Docker image mein pack karo
-#   4. GHCR (ghcr.io) mein push karo
-#      - :latest tag  → sirf ek rehta hai (purana replace hota hai)
-#      - :v1.0-1 tag  → version ke saath bhi push hota hai
-#
-# Trigger: main branch pe push hone par automatically chalega
-# =============================================================
-
 name: Build RPM and Push to GHCR
 
 on:
   push:
     branches:
       - main
-      - master
-  workflow_dispatch:   # Manual trigger bhi kar sakte ho
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
-  # image name: ghcr.io/<github-username>/<repo-name>
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
@@ -31,162 +15,141 @@ jobs:
     name: Build RPM → Pack → Push GHCR
     runs-on: ubuntu-latest
 
-    # GHCR write permission
     permissions:
       contents: read
       packages: write
 
     steps:
 
-      # ── Step 1: Code checkout ─────────────────────────────
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      # ── Step 2: RPM build tools install ──────────────────
       - name: Install RPM build tools
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y rpm rpmbuild || true
-          sudo apt-get install -y rpm build-essential || true
-          which rpmbuild && echo "rpmbuild ready" || (echo "rpmbuild install failed" && exit 1)
+          sudo apt-get install -y rpm rpmbuild rsync 2>/dev/null || true
+          sudo apt-get install -y rpm build-essential rsync || true
+          which rpmbuild && echo "✅ rpmbuild ready" || (echo "❌ rpmbuild not found" && exit 1)
 
-      # ── Step 3: RPM build environment setup ──────────────
-      - name: Setup RPM build directory
-        run: |
-          mkdir -p $HOME/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-          echo "RPM build tree ready"
-
-      # ── Step 4: Spec file se version nikalo ──────────────
-      - name: Extract RPM version from spec file
-        id: rpm_version
+      - name: Extract RPM info from spec file
+        id: rpm_info
         run: |
           SPEC_FILE=$(find . -name "*.spec" | head -1)
-          if [ -z "$SPEC_FILE" ]; then
-            echo "ERROR: .spec file nahi mili!"
-            exit 1
-          fi
-          echo "Spec file mili: $SPEC_FILE"
+          echo "Spec file: $SPEC_FILE"
 
-          RPM_NAME=$(grep -i "^Name:" "$SPEC_FILE" | awk '{print $2}' | tr -d '[:space:]')
-          RPM_VERSION=$(grep -i "^Version:" "$SPEC_FILE" | awk '{print $2}' | tr -d '[:space:]')
-          RPM_RELEASE=$(grep -i "^Release:" "$SPEC_FILE" | awk '{print $2}' | sed 's/%{.*}//g' | tr -d '[:space:]')
+          RPM_NAME=$(grep -i "^Name:"    "$SPEC_FILE" | awk '{print $2}' | tr -d '[:space:]')
+          RPM_VER=$( grep -i "^Version:" "$SPEC_FILE" | awk '{print $2}' | tr -d '[:space:]')
+          RPM_REL=$( grep -i "^Release:" "$SPEC_FILE" | awk '{print $2}' | sed 's/%{.*}//g' | tr -d '[:space:]')
 
-          echo "RPM Name   : $RPM_NAME"
-          echo "RPM Version: $RPM_VERSION"
-          echo "RPM Release: $RPM_RELEASE"
+          echo "Name=$RPM_NAME  Version=$RPM_VER  Release=$RPM_REL"
 
-          # GitHub Actions output set karo
-          echo "rpm_name=$RPM_NAME"         >> $GITHUB_OUTPUT
-          echo "rpm_version=$RPM_VERSION"   >> $GITHUB_OUTPUT
-          echo "rpm_release=$RPM_RELEASE"   >> $GITHUB_OUTPUT
-          echo "spec_file=$SPEC_FILE"       >> $GITHUB_OUTPUT
-          echo "full_version=$RPM_VERSION-$RPM_RELEASE" >> $GITHUB_OUTPUT
+          echo "rpm_name=$RPM_NAME"                  >> $GITHUB_OUTPUT
+          echo "rpm_version=$RPM_VER"                >> $GITHUB_OUTPUT
+          echo "rpm_release=$RPM_REL"                >> $GITHUB_OUTPUT
+          echo "spec_file=$SPEC_FILE"                >> $GITHUB_OUTPUT
+          echo "full_version=${RPM_VER}-${RPM_REL}"  >> $GITHUB_OUTPUT
 
-      # ── Step 5: Source tarball banao ─────────────────────
+      - name: Setup RPM build tree
+        run: |
+          mkdir -p $HOME/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+          echo "✅ RPM build tree ready"
+
       - name: Create source tarball
         run: |
-          RPM_NAME="${{ steps.rpm_version.outputs.rpm_name }}"
-          RPM_VERSION="${{ steps.rpm_version.outputs.rpm_version }}"
+          RPM_NAME="${{ steps.rpm_info.outputs.rpm_name }}"
+          RPM_VER="${{ steps.rpm_info.outputs.rpm_version }}"
+          SOURCE_DIR="${RPM_NAME}-${RPM_VER}"
+          TARBALL="$HOME/rpmbuild/SOURCES/${SOURCE_DIR}.tar.gz"
 
-          tar --exclude=".git" \
-              --exclude=".github" \
-              --exclude="$HOME/rpmbuild" \
-              -czf "$HOME/rpmbuild/SOURCES/${RPM_NAME}-${RPM_VERSION}.tar.gz" \
-              -C $(pwd) .
+          echo "=== Source dir: ${SOURCE_DIR} ==="
 
-          echo "Tarball bana: $HOME/rpmbuild/SOURCES/${RPM_NAME}-${RPM_VERSION}.tar.gz"
-          ls -lh "$HOME/rpmbuild/SOURCES/"
+          # Temp folder mein source copy karo with correct name
+          mkdir -p "/tmp/rpmsrc/${SOURCE_DIR}"
+          cp -r . "/tmp/rpmsrc/${SOURCE_DIR}/"
+          rm -rf "/tmp/rpmsrc/${SOURCE_DIR}/.git"
+          rm -rf "/tmp/rpmsrc/${SOURCE_DIR}/.github"
 
-      # ── Step 6: Spec file copy karo ──────────────────────
-      - name: Copy spec file to build dir
-        run: |
-          cp "${{ steps.rpm_version.outputs.spec_file }}" "$HOME/rpmbuild/SPECS/"
-          ls -la "$HOME/rpmbuild/SPECS/"
+          # Tarball banao
+          tar -czf "${TARBALL}" -C "/tmp/rpmsrc" "${SOURCE_DIR}"
 
-      # ── Step 7: RPM build karo ───────────────────────────
-      - name: Build RPM
-        run: |
-          SPEC_BASENAME=$(basename "${{ steps.rpm_version.outputs.spec_file }}")
-          rpmbuild --define "_topdir $HOME/rpmbuild" \
-                   -bb "$HOME/rpmbuild/SPECS/$SPEC_BASENAME"
+          # Verify — andar folder hai ya nahi
+          echo "=== Tarball top-level ==="
+          tar -tzf "${TARBALL}" | head -5
+          FIRST=$(tar -tzf "${TARBALL}" | head -1)
+          echo "First entry: ${FIRST}"
 
-          # RPM file dhundo
-          RPM_FILE=$(find $HOME/rpmbuild/RPMS -name "*.rpm" | head -1)
-          if [ -z "$RPM_FILE" ]; then
-            echo "ERROR: RPM build fail hua!"
+          if [[ "$FIRST" == "${SOURCE_DIR}/" ]]; then
+            echo "✅ Tarball structure sahi hai: ${SOURCE_DIR}/ folder andar hai"
+          else
+            echo "❌ Tarball structure galat hai! First entry: ${FIRST}"
             exit 1
           fi
 
-          echo "RPM bana: $RPM_FILE"
+      - name: Copy spec file
+        run: |
+          cp "${{ steps.rpm_info.outputs.spec_file }}" "$HOME/rpmbuild/SPECS/"
+          echo "✅ Spec file copied"
+
+      - name: Build RPM
+        run: |
+          SPEC_BASENAME=$(basename "${{ steps.rpm_info.outputs.spec_file }}")
+
+          rpmbuild \
+            --define "_topdir $HOME/rpmbuild" \
+            -bb "$HOME/rpmbuild/SPECS/$SPEC_BASENAME"
+
+          RPM_FILE=$(find $HOME/rpmbuild/RPMS -name "*.rpm" | head -1)
+          if [ -z "$RPM_FILE" ]; then
+            echo "❌ RPM build fail hua!"
+            exit 1
+          fi
+
+          echo "✅ RPM bana: $RPM_FILE"
           ls -lh "$RPM_FILE"
 
-          # Path save karo agle steps ke liye
-          echo "RPM_FILE=$RPM_FILE" >> $GITHUB_ENV
-          echo "RPM_FILENAME=$(basename $RPM_FILE)" >> $GITHUB_ENV
+          echo "RPM_FILE=$RPM_FILE"                    >> $GITHUB_ENV
+          echo "RPM_FILENAME=$(basename $RPM_FILE)"    >> $GITHUB_ENV
 
-      # ── Step 8: RPM ko workspace mein copy karo ──────────
       - name: Copy RPM to workspace
         run: |
           cp "$RPM_FILE" ./
-          echo "RPM workspace mein copy hua: $RPM_FILENAME"
+          echo "✅ RPM workspace mein: $RPM_FILENAME"
 
-      # ── Step 9: Docker Buildx setup ──────────────────────
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # ── Step 10: GHCR mein login ─────────────────────────
-      - name: Login to GitHub Container Registry
+      - name: Login to GHCR
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # ── Step 11: Image metadata/tags banao ───────────────
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest
-            type=raw,value=${{ steps.rpm_version.outputs.full_version }}
-
-      # ── Step 12: Dockerfile on-the-fly banao ─────────────
       - name: Create Dockerfile
         run: |
           cat > Dockerfile.rpm << EOF
-          # RPM ko slim image mein pack karo
-          FROM redhat/ubi9-minimal:latest AS base
+          FROM redhat/ubi9-minimal:latest
           COPY ${RPM_FILENAME} /rpm/
           LABEL org.opencontainers.image.source="https://github.com/${{ github.repository }}"
-          LABEL org.opencontainers.image.description="RPM Package: ${RPM_FILENAME}"
-          LABEL rpm.version="${{ steps.rpm_version.outputs.full_version }}"
+          LABEL rpm.version="${{ steps.rpm_info.outputs.full_version }}"
           LABEL rpm.filename="${RPM_FILENAME}"
-          CMD ["/bin/sh", "-c", "ls /rpm/"]
+          CMD ["/bin/sh", "-c", "ls -lh /rpm/"]
           EOF
-
-          echo "=== Dockerfile ==="
           cat Dockerfile.rpm
 
-      # ── Step 13: Docker image build aur GHCR push ────────
-      - name: Build and Push Docker image to GHCR
+      - name: Build and Push image to GHCR
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile.rpm
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.rpm_info.outputs.full_version }}
 
-      # ── Step 14: Summary print karo ──────────────────────
-      - name: Print summary
+      - name: Summary
         run: |
-          echo "============================================"
-          echo "  ✅ Build aur Push Complete!"
-          echo "============================================"
-          echo "  RPM      : $RPM_FILENAME"
-          echo "  Version  : ${{ steps.rpm_version.outputs.full_version }}"
-          echo "  Image    : ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
-          echo "  Image    : ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.rpm_version.outputs.full_version }}"
-          echo "============================================"
+          echo "✅ Done!"
+          echo "RPM   : $RPM_FILENAME"
+          echo "Image : ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+          echo "Image : ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.rpm_info.outputs.full_version }}"
