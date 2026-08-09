@@ -1,0 +1,226 @@
+// =============================================================
+// Jenkinsfile-deploy
+// Kaam: GHCR se latest RPM image pull karo, RPM extract karo,
+//       aur Nexus ke local yum repository mein push karo.
+//       Nexus pe purana aur naya dono versions rehte hain.
+// =============================================================
+
+pipeline {
+
+    agent any
+
+    // ── Jenkins mein ye credentials pehle se banao ──────────────
+    // GITHUB_TOKEN   → Secret text  (GHCR pull ke liye)
+    // GITHUB_USER    → Secret text  (GitHub username)
+    // NEXUS_USER     → Secret text  (Nexus username)
+    // NEXUS_PASSWORD → Secret text  (Nexus password)
+    // ─────────────────────────────────────────────────────────────
+
+    environment {
+        // GitHub Container Registry
+        GHCR_REGISTRY   = "ghcr.io"
+        GITHUB_USER     = credentials('GITHUB_USER')
+        GITHUB_TOKEN    = credentials('GITHUB_TOKEN')
+
+        // RPM package name (Jenkinsfile-build se same hona chahiye)
+        RPM_NAME        = "<YOUR_RPM_NAME>"                   // e.g. myapp
+
+        // GHCR image
+        IMAGE_NAME      = "${GHCR_REGISTRY}/${GITHUB_USER}/${RPM_NAME}"
+
+        // Nexus settings
+        NEXUS_URL       = "http://<YOUR_NEXUS_HOST>:8081"     // e.g. http://192.168.1.10:8081
+        NEXUS_REPO      = "<YOUR_NEXUS_YUM_REPO>"             // e.g. my-yum-repo
+        NEXUS_USER      = credentials('NEXUS_USER')
+        NEXUS_PASSWORD  = credentials('NEXUS_PASSWORD')
+
+        // Temp directory jahan RPM extract hoga
+        DEPLOY_DIR      = "/tmp/rpm-deploy-${BUILD_NUMBER}"
+    }
+
+    stages {
+
+        // ── Stage 1: Workspace saaf karo ─────────────────────────
+        stage('Clean Workspace') {
+            steps {
+                cleanWs()
+                sh "mkdir -p ${DEPLOY_DIR}"
+            }
+        }
+
+        // ── Stage 2: GHCR mein login ─────────────────────────────
+        stage('Login to GHCR') {
+            steps {
+                sh '''
+                    echo "${GITHUB_TOKEN}" | docker login ${GHCR_REGISTRY} \
+                        -u "${GITHUB_USER}" \
+                        --password-stdin
+                    echo "GHCR login successful."
+                '''
+            }
+        }
+
+        // ── Stage 3: GHCR se latest image pull karo ──────────────
+        stage('Pull RPM Image from GHCR') {
+            steps {
+                sh '''
+                    echo "=== GHCR se latest image pull ho raha hai ==="
+                    docker pull "${IMAGE_NAME}:latest"
+                    echo "Pull complete."
+                '''
+            }
+        }
+
+        // ── Stage 4: Image se RPM file nikalo ────────────────────
+        stage('Extract RPM from Image') {
+            steps {
+                sh '''
+                    echo "=== Image se RPM extract ho raha hai ==="
+
+                    # Container create karo (run mat karo, sirf create)
+                    CONTAINER_ID=$(docker create "${IMAGE_NAME}:latest")
+
+                    # /rpm/ folder se saari .rpm files nikalo
+                    docker cp "${CONTAINER_ID}:/rpm/." "${DEPLOY_DIR}/"
+
+                    # Container delete karo
+                    docker rm "${CONTAINER_ID}"
+
+                    # RPM file verify karo
+                    RPM_FILE=$(find "${DEPLOY_DIR}" -name "*.rpm" | head -1)
+                    if [ -z "${RPM_FILE}" ]; then
+                        echo "ERROR: Image mein RPM file nahi mili!"
+                        exit 1
+                    fi
+
+                    echo "RPM file mili: ${RPM_FILE}"
+                    RPM_VER=$(rpm -qp --queryformat "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}" "${RPM_FILE}")
+                    echo "RPM Package: ${RPM_VER}"
+
+                    # Version save karo
+                    echo "${RPM_FILE}" > /tmp/deploy_rpm_path.txt
+                    echo "${RPM_VER}"  > /tmp/deploy_rpm_name.txt
+                '''
+            }
+        }
+
+        // ── Stage 5: Nexus mein existing versions check karo ─────
+        stage('Check Existing in Nexus') {
+            steps {
+                sh '''
+                    echo "=== Nexus mein existing RPMs check ho rahi hai ==="
+                    RPM_NAME_FULL=$(cat /tmp/deploy_rpm_name.txt)
+
+                    # Nexus REST API se existing components list karo
+                    # (yahan dono versions - purana aur naya - rehenge)
+                    EXISTING=$(curl -s \
+                        -u "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+                        "${NEXUS_URL}/service/rest/v1/components?repository=${NEXUS_REPO}" \
+                        | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    items = data.get('items', [])
+    print(f'Nexus mein abhi {len(items)} components hain:')
+    for item in items:
+        print(f'  - {item.get(\"name\",\"?\")} v{item.get(\"version\",\"?\")}')
+except:
+    print('List fetch nahi ho saki ya repo khali hai.')
+" 2>/dev/null || echo "Nexus se info nahi mili.")
+
+                    echo "${EXISTING}"
+                    echo "Naya RPM abhi push hoga, purane sab versions SAFE rehenge."
+                '''
+            }
+        }
+
+        // ── Stage 6: RPM Nexus mein push karo ────────────────────
+        stage('Push RPM to Nexus') {
+            steps {
+                sh '''
+                    RPM_FILE=$(cat /tmp/deploy_rpm_path.txt)
+                    RPM_FILENAME=$(basename "${RPM_FILE}")
+                    RPM_ARCH=$(rpm -qp --queryformat "%{ARCH}" "${RPM_FILE}")
+
+                    echo "=== Nexus yum repo mein push ho raha hai ==="
+                    echo "File: ${RPM_FILENAME}"
+                    echo "Arch: ${RPM_ARCH}"
+
+                    # Nexus REST API se RPM upload karo
+                    HTTP_STATUS=$(curl -s -o /tmp/nexus_response.txt -w "%{http_code}" \
+                        -u "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+                        -X POST \
+                        "${NEXUS_URL}/service/rest/v1/components?repository=${NEXUS_REPO}" \
+                        -F "yum.directory=/${RPM_ARCH}" \
+                        -F "yum.asset=@${RPM_FILE};type=application/x-rpm")
+
+                    echo "HTTP Status: ${HTTP_STATUS}"
+                    cat /tmp/nexus_response.txt
+
+                    # Success check (204 = success Nexus ke liye)
+                    if [ "${HTTP_STATUS}" = "204" ] || [ "${HTTP_STATUS}" = "200" ] || [ "${HTTP_STATUS}" = "201" ]; then
+                        echo "✅ RPM successfully Nexus mein push ho gaya!"
+                        echo "Purane versions Nexus mein safe hain."
+                    else
+                        echo "❌ Nexus push fail hua! HTTP Status: ${HTTP_STATUS}"
+                        cat /tmp/nexus_response.txt
+                        exit 1
+                    fi
+                '''
+            }
+        }
+
+        // ── Stage 7: Nexus pe naya version verify karo ───────────
+        stage('Verify in Nexus') {
+            steps {
+                sh '''
+                    echo "=== Nexus mein updated list ==="
+                    curl -s \
+                        -u "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+                        "${NEXUS_URL}/service/rest/v1/components?repository=${NEXUS_REPO}" \
+                        | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    items = data.get('items', [])
+    print(f'Nexus mein ab {len(items)} components hain (purane + naya):')
+    for item in items:
+        print(f'  ✔ {item.get(\"name\",\"?\")} v{item.get(\"version\",\"?\")}')
+except Exception as e:
+    print(f'Verify nahi ho saka: {e}')
+"
+                '''
+            }
+        }
+
+        // ── Stage 8: Local cleanup ────────────────────────────────
+        stage('Cleanup') {
+            steps {
+                sh '''
+                    docker rmi "${IMAGE_NAME}:latest" || true
+                    docker logout ${GHCR_REGISTRY}   || true
+                    rm -rf "${DEPLOY_DIR}"
+                    rm -f /tmp/deploy_rpm_path.txt /tmp/deploy_rpm_name.txt /tmp/nexus_response.txt
+                    echo "Local cleanup ho gaya."
+                '''
+            }
+        }
+    }
+
+    // ── Post actions ─────────────────────────────────────────────
+    post {
+        success {
+            echo "✅ RPM deploy successful! GHCR se Nexus tak pahunch gaya."
+        }
+        failure {
+            echo "❌ Deploy pipeline fail hui. Upar ke logs dekho."
+            sh '''
+                docker logout ${GHCR_REGISTRY} || true
+                rm -rf "${DEPLOY_DIR}" || true
+            '''
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

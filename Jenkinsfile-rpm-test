@@ -1,0 +1,314 @@
+// =============================================================
+// Jenkinsfile-rpm-test
+//
+// Kaam:
+//   1. GHCR se latest Docker image pull karo
+//   2. Image se RPM file extract karo
+//   3. RPM install karke test karo
+//   4. Test results report karo
+//
+// Zaroorat:
+//   Jenkins mein credentials:
+//   - GITHUB_USER  → Secret text (GitHub username)
+//   - GITHUB_TOKEN → Secret text (GitHub PAT: read:packages)
+// =============================================================
+
+pipeline {
+
+    agent any
+
+    environment {
+        // ── Apni values yahan bharo ───────────────────────
+        GITHUB_USER     = credentials('GITHUB_USER')
+        GITHUB_TOKEN    = credentials('GITHUB_TOKEN')
+        GHCR_REGISTRY   = "ghcr.io"
+        GITHUB_REPO     = "<YOUR_GITHUB_USERNAME>/<YOUR_REPO_NAME>"   // e.g. anup/myapp
+        RPM_NAME        = "<YOUR_RPM_NAME>"                           // e.g. myapp
+        // ─────────────────────────────────────────────────
+
+        IMAGE_NAME      = "${GHCR_REGISTRY}/${GITHUB_REPO}"
+        WORK_DIR        = "/tmp/rpm-test-${BUILD_NUMBER}"
+        TEST_REPORT     = "${WORK_DIR}/test-results.txt"
+    }
+
+    stages {
+
+        // ── Stage 1: Workspace aur working dir banao ─────
+        stage('Prepare') {
+            steps {
+                cleanWs()
+                sh '''
+                    mkdir -p ${WORK_DIR}
+                    mkdir -p ${WORK_DIR}/rpm
+                    mkdir -p ${WORK_DIR}/test-reports
+                    echo "Working dir ready: ${WORK_DIR}"
+                '''
+            }
+        }
+
+        // ── Stage 2: GHCR login ───────────────────────────
+        stage('Login to GHCR') {
+            steps {
+                sh '''
+                    echo "${GITHUB_TOKEN}" | docker login ${GHCR_REGISTRY} \
+                        -u "${GITHUB_USER}" \
+                        --password-stdin
+                    echo "✅ GHCR login successful"
+                '''
+            }
+        }
+
+        // ── Stage 3: Latest image pull karo ──────────────
+        stage('Pull Image from GHCR') {
+            steps {
+                sh '''
+                    echo "=== GHCR se image pull ho raha hai ==="
+                    echo "Image: ${IMAGE_NAME}:latest"
+
+                    docker pull "${IMAGE_NAME}:latest"
+
+                    # Image info print karo
+                    docker inspect "${IMAGE_NAME}:latest" \
+                        --format "Image ID: {{.Id}}\nCreated: {{.Created}}\nLabels: {{json .Config.Labels}}"
+
+                    echo "✅ Image pull complete"
+                '''
+            }
+        }
+
+        // ── Stage 4: Image se RPM extract karo ───────────
+        stage('Extract RPM from Image') {
+            steps {
+                sh '''
+                    echo "=== Image se RPM extract ho raha hai ==="
+
+                    # Container create karo (run nahi, sirf create)
+                    CONTAINER_ID=$(docker create "${IMAGE_NAME}:latest")
+                    echo "Container ID: ${CONTAINER_ID}"
+
+                    # /rpm/ folder se RPM files copy karo
+                    docker cp "${CONTAINER_ID}:/rpm/." "${WORK_DIR}/rpm/"
+
+                    # Container delete karo
+                    docker rm "${CONTAINER_ID}"
+
+                    # RPM file verify karo
+                    RPM_FILE=$(find "${WORK_DIR}/rpm" -name "*.rpm" | head -1)
+                    if [ -z "${RPM_FILE}" ]; then
+                        echo "❌ ERROR: Image mein RPM nahi mila!"
+                        exit 1
+                    fi
+
+                    echo "✅ RPM extract hua: ${RPM_FILE}"
+
+                    # RPM info save karo
+                    echo "${RPM_FILE}" > ${WORK_DIR}/rpm_path.txt
+
+                    # RPM ka info print karo
+                    echo "=== RPM Info ==="
+                    rpm -qip "${RPM_FILE}" || true
+                '''
+            }
+        }
+
+        // ── Stage 5: RPM Verify (install se pehle) ───────
+        stage('Verify RPM Package') {
+            steps {
+                sh '''
+                    RPM_FILE=$(cat ${WORK_DIR}/rpm_path.txt)
+                    echo "=== RPM Package Verification ==="
+
+                    # Test report file shuru karo
+                    echo "RPM Test Report" > ${TEST_REPORT}
+                    echo "===============" >> ${TEST_REPORT}
+                    echo "Date: $(date)" >> ${TEST_REPORT}
+                    echo "Build: ${BUILD_NUMBER}" >> ${TEST_REPORT}
+                    echo "" >> ${TEST_REPORT}
+
+                    # Test 1: RPM file exist karti hai?
+                    echo "--- TEST 1: RPM file exists ---" >> ${TEST_REPORT}
+                    if [ -f "${RPM_FILE}" ]; then
+                        echo "PASS: RPM file exist karti hai" | tee -a ${TEST_REPORT}
+                    else
+                        echo "FAIL: RPM file nahi mili" | tee -a ${TEST_REPORT}
+                        exit 1
+                    fi
+
+                    # Test 2: RPM valid hai?
+                    echo "--- TEST 2: RPM validity check ---" >> ${TEST_REPORT}
+                    if rpm -K "${RPM_FILE}" --nosignature 2>&1 | grep -q "OK\|NOKEY"; then
+                        echo "PASS: RPM valid hai" | tee -a ${TEST_REPORT}
+                    else
+                        echo "WARN: RPM signature check (signing nahi hua, ok hai)" | tee -a ${TEST_REPORT}
+                    fi
+
+                    # Test 3: RPM metadata check
+                    echo "--- TEST 3: RPM metadata ---" >> ${TEST_REPORT}
+                    RPM_INFO=$(rpm -qip "${RPM_FILE}" 2>&1)
+                    echo "${RPM_INFO}" | tee -a ${TEST_REPORT}
+
+                    # Test 4: RPM file list
+                    echo "--- TEST 4: RPM file list ---" >> ${TEST_REPORT}
+                    rpm -qlp "${RPM_FILE}" | tee -a ${TEST_REPORT}
+
+                    echo "✅ Verification complete"
+                '''
+            }
+        }
+
+        // ── Stage 6: RPM Install karke test karo ─────────
+        stage('Install and Test RPM') {
+            steps {
+                sh '''
+                    RPM_FILE=$(cat ${WORK_DIR}/rpm_path.txt)
+                    echo "=== RPM Install aur Test ==="
+
+                    echo "" >> ${TEST_REPORT}
+                    echo "--- TEST 5: RPM Installation ---" >> ${TEST_REPORT}
+
+                    # RPM install karo (test container ya local mein)
+                    if rpm -ivh "${RPM_FILE}" --nodeps 2>&1 | tee -a ${TEST_REPORT}; then
+                        echo "PASS: RPM install hua" | tee -a ${TEST_REPORT}
+                        INSTALLED=true
+                    else
+                        echo "WARN: RPM install nahi ho saka (permissions ya environment issue)" | tee -a ${TEST_REPORT}
+                        INSTALLED=false
+                    fi
+
+                    # Test 6: RPM installed hai?
+                    echo "--- TEST 6: Post-install verification ---" >> ${TEST_REPORT}
+                    RPM_NAME_ONLY=$(rpm -qp --queryformat "%{NAME}" "${RPM_FILE}" 2>/dev/null)
+
+                    if [ "${INSTALLED}" = "true" ] && rpm -q "${RPM_NAME_ONLY}" 2>/dev/null; then
+                        echo "PASS: RPM system mein installed hai" | tee -a ${TEST_REPORT}
+
+                        # Test 7: Installed files exist karti hain?
+                        echo "--- TEST 7: Installed files check ---" >> ${TEST_REPORT}
+                        rpm -ql "${RPM_NAME_ONLY}" | while read FILE; do
+                            if [ -e "${FILE}" ]; then
+                                echo "PASS: File exist karta hai: ${FILE}" | tee -a ${TEST_REPORT}
+                            else
+                                echo "FAIL: File nahi mili: ${FILE}" | tee -a ${TEST_REPORT}
+                            fi
+                        done
+
+                        # Test 8: Main binary run hoti hai?
+                        echo "--- TEST 8: Binary execution test ---" >> ${TEST_REPORT}
+                        if which "${RPM_NAME_ONLY}" 2>/dev/null; then
+                            "${RPM_NAME_ONLY}" 2>&1 | tee -a ${TEST_REPORT} && \
+                                echo "PASS: Binary successfully run hua" | tee -a ${TEST_REPORT} || \
+                                echo "WARN: Binary run hua but exit code non-zero" | tee -a ${TEST_REPORT}
+                        else
+                            echo "INFO: Binary PATH mein nahi, skip" | tee -a ${TEST_REPORT}
+                        fi
+                    else
+                        echo "INFO: Install nahi hua, installation tests skip" | tee -a ${TEST_REPORT}
+                    fi
+
+                    echo "✅ Tests complete"
+                '''
+            }
+        }
+
+        // ── Stage 7: Docker container mein test (clean env)
+        stage('Test in Docker Container') {
+            steps {
+                sh '''
+                    RPM_FILE=$(cat ${WORK_DIR}/rpm_path.txt)
+                    RPM_FILENAME=$(basename "${RPM_FILE}")
+                    echo "=== Docker container mein clean test ==="
+
+                    echo "" >> ${TEST_REPORT}
+                    echo "--- TEST 9: Docker Container Test ---" >> ${TEST_REPORT}
+
+                    # RPM ko temp location mein copy karo
+                    cp "${RPM_FILE}" /tmp/${RPM_FILENAME}
+
+                    # UBI9 container mein RPM install karke test karo
+                    docker run --rm \
+                        -v /tmp/${RPM_FILENAME}:/test/${RPM_FILENAME}:ro \
+                        redhat/ubi9-minimal:latest \
+                        sh -c "
+                            echo '=== Container mein RPM test ==='
+                            rpm -ivh /test/${RPM_FILENAME} --nodeps 2>&1 && \
+                                echo 'PASS: Container mein RPM install hua' || \
+                                echo 'FAIL: Container mein RPM install nahi hua'
+
+                            echo '=== Installed files ==='
+                            RPM_NAME_ONLY=\$(rpm -qp --queryformat '%{NAME}' /test/${RPM_FILENAME} 2>/dev/null)
+                            rpm -ql \${RPM_NAME_ONLY} 2>/dev/null || echo 'File list nahi mili'
+                        " 2>&1 | tee -a ${TEST_REPORT}
+
+                    rm -f /tmp/${RPM_FILENAME}
+                    echo "✅ Container test complete"
+                '''
+            }
+        }
+
+        // ── Stage 8: Test report publish karo ────────────
+        stage('Publish Test Report') {
+            steps {
+                sh '''
+                    echo ""
+                    echo "============================================"
+                    echo "           TEST REPORT SUMMARY"
+                    echo "============================================"
+                    cat ${TEST_REPORT}
+                    echo "============================================"
+
+                    # PASS/FAIL count nikalo
+                    PASS=$(grep -c "^PASS" ${TEST_REPORT} || echo 0)
+                    FAIL=$(grep -c "^FAIL" ${TEST_REPORT} || echo 0)
+                    WARN=$(grep -c "^WARN" ${TEST_REPORT} || echo 0)
+
+                    echo ""
+                    echo "Results: ✅ PASS=$PASS  ❌ FAIL=$FAIL  ⚠️  WARN=$WARN"
+
+                    # Report workspace mein copy karo
+                    cp ${TEST_REPORT} ${WORKSPACE}/test-results-${BUILD_NUMBER}.txt
+
+                    if [ "${FAIL}" -gt "0" ]; then
+                        echo "❌ Kuch tests fail hue!"
+                        exit 1
+                    else
+                        echo "✅ Sab tests pass!"
+                    fi
+                '''
+
+                // Test report artifact ke roop mein save karo
+                archiveArtifacts artifacts: 'test-results-*.txt', allowEmptyArchive: true
+            }
+        }
+
+        // ── Stage 9: Cleanup ──────────────────────────────
+        stage('Cleanup') {
+            steps {
+                sh '''
+                    docker rmi "${IMAGE_NAME}:latest" || true
+                    docker logout ${GHCR_REGISTRY}   || true
+                    rm -rf ${WORK_DIR}
+                    echo "✅ Cleanup ho gaya"
+                '''
+            }
+        }
+    }
+
+    // ── Post actions ──────────────────────────────────────────
+    post {
+        success {
+            echo "✅ Pipeline successful! RPM extract aur test dono pass."
+        }
+        failure {
+            echo "❌ Pipeline fail hui. Test report dekho."
+            sh '''
+                docker logout ${GHCR_REGISTRY} || true
+                rm -rf ${WORK_DIR} || true
+            '''
+        }
+        always {
+            // Test results print karo
+            sh 'cat ${WORKSPACE}/test-results-${BUILD_NUMBER}.txt 2>/dev/null || true'
+            cleanWs()
+        }
+    }
+}

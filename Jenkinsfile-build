@@ -1,0 +1,235 @@
+// =============================================================
+// Jenkinsfile-build
+// Kaam: GitHub se source code lekar RPM build karo aur
+//       GitHub Container Registry (GHCR) mein push karo.
+//       Purana image delete ho jata hai, sirf latest rehta hai.
+// =============================================================
+
+pipeline {
+
+    agent any
+
+    // ── Jenkins mein ye credentials pehle se banao ──────────────
+    // GITHUB_TOKEN  → Secret text  (ghp_xxxx  ya  PAT with read/write:packages)
+    // GITHUB_USER   → Secret text  (tumhara GitHub username)
+    // ─────────────────────────────────────────────────────────────
+
+    environment {
+        // GitHub Container Registry
+        GHCR_REGISTRY   = "ghcr.io"
+        GITHUB_USER     = credentials('GITHUB_USER')          // GitHub username
+        GITHUB_TOKEN    = credentials('GITHUB_TOKEN')         // GitHub PAT
+
+        // GitHub repo (source code jahan hai)
+        GITHUB_REPO_URL = "https://github.com/${GITHUB_USER}/<YOUR_REPO_NAME>.git"
+        GITHUB_BRANCH   = "main"                              // ya jo bhi branch ho
+
+        // RPM spec / package details
+        RPM_NAME        = "<YOUR_RPM_NAME>"                   // e.g. myapp
+        RPM_VERSION     = ""                                  // auto-detect karta hai neeche
+        RPM_SPEC_FILE   = "packaging/<YOUR_SPEC_FILE>.spec"   // spec file ka path
+
+        // GHCR image name  →  ghcr.io/<user>/<rpm-name>
+        IMAGE_NAME      = "${GHCR_REGISTRY}/${GITHUB_USER}/${RPM_NAME}"
+
+        // Build workspace
+        BUILD_DIR       = "${WORKSPACE}/rpmbuild"
+    }
+
+    stages {
+
+        // ── Stage 1: Purana code saaf karo ───────────────────────
+        stage('Clean Workspace') {
+            steps {
+                cleanWs()
+            }
+        }
+
+        // ── Stage 2: GitHub se source code lo ────────────────────
+        stage('Checkout Source') {
+            steps {
+                git branch: "${GITHUB_BRANCH}",
+                    credentialsId: 'GITHUB_TOKEN',
+                    url: "${GITHUB_REPO_URL}"
+            }
+        }
+
+        // ── Stage 3: RPM build environment setup ─────────────────
+        stage('Setup RPM Build Env') {
+            steps {
+                sh '''
+                    # Required tools install karo (agar pehle se na ho)
+                    which rpmbuild || sudo yum install -y rpm-build rpmdevtools
+
+                    # RPM build tree banao
+                    mkdir -p ${BUILD_DIR}/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+
+                    # Spec file copy karo
+                    cp ${RPM_SPEC_FILE} ${BUILD_DIR}/SPECS/
+                '''
+            }
+        }
+
+        // ── Stage 4: Source tarball banao ────────────────────────
+        stage('Prepare Sources') {
+            steps {
+                sh '''
+                    # Source files ko tarball mein pack karo
+                    # (apni zaroorat ke hisaab se adjust karo)
+                    SPEC_NAME=$(basename ${RPM_SPEC_FILE} .spec)
+                    RPM_VER=$(grep "^Version:" ${RPM_SPEC_FILE} | awk '{print $2}')
+                    tar --exclude=".git" \
+                        --exclude="rpmbuild" \
+                        -czf ${BUILD_DIR}/SOURCES/${SPEC_NAME}-${RPM_VER}.tar.gz \
+                        -C ${WORKSPACE} .
+                '''
+            }
+        }
+
+        // ── Stage 5: RPM build karo ───────────────────────────────
+        stage('Build RPM') {
+            steps {
+                sh '''
+                    rpmbuild --define "_topdir ${BUILD_DIR}" \
+                             -bb ${BUILD_DIR}/SPECS/$(basename ${RPM_SPEC_FILE})
+
+                    # Build hua RPM dhundo aur version capture karo
+                    RPM_FILE=$(find ${BUILD_DIR}/RPMS -name "*.rpm" | head -1)
+                    if [ -z "${RPM_FILE}" ]; then
+                        echo "ERROR: RPM build fail ho gaya!"
+                        exit 1
+                    fi
+                    echo "RPM bana: ${RPM_FILE}"
+
+                    # Version env mein save karo agle stages ke liye
+                    RPM_VER=$(rpm -qp --queryformat "%{VERSION}-%{RELEASE}" "${RPM_FILE}")
+                    echo "${RPM_VER}" > /tmp/rpm_version.txt
+                    echo "RPM Version: ${RPM_VER}"
+                '''
+            }
+        }
+
+        // ── Stage 6: RPM ko Docker image mein pack karo ──────────
+        stage('Package RPM into Container Image') {
+            steps {
+                sh '''
+                    RPM_FILE=$(find ${BUILD_DIR}/RPMS -name "*.rpm" | head -1)
+                    RPM_VER=$(cat /tmp/rpm_version.txt)
+                    RPM_FILENAME=$(basename ${RPM_FILE})
+
+                    # Dockerfile on-the-fly banao
+                    cat > /tmp/Dockerfile.rpm <<DOCKEREOF
+FROM scratch
+# RPM file ko image mein copy karo
+COPY ${RPM_FILENAME} /rpm/
+LABEL org.opencontainers.image.source="https://github.com/${GITHUB_USER}/${RPM_NAME}"
+LABEL version="${RPM_VER}"
+DOCKEREOF
+
+                    # RPM ko temp build context mein copy karo
+                    cp "${RPM_FILE}" /tmp/${RPM_FILENAME}
+
+                    # Docker image build karo
+                    docker build \
+                        --no-cache \
+                        -t "${IMAGE_NAME}:${RPM_VER}" \
+                        -t "${IMAGE_NAME}:latest" \
+                        -f /tmp/Dockerfile.rpm \
+                        /tmp/
+                '''
+            }
+        }
+
+        // ── Stage 7: GHCR mein login karo ────────────────────────
+        stage('Login to GHCR') {
+            steps {
+                sh '''
+                    echo "${GITHUB_TOKEN}" | docker login ${GHCR_REGISTRY} \
+                        -u "${GITHUB_USER}" \
+                        --password-stdin
+                '''
+            }
+        }
+
+        // ── Stage 8: Purana latest image GHCR se delete karo ─────
+        stage('Delete Old Image from GHCR') {
+            steps {
+                sh '''
+                    echo "=== GHCR pe purane images dhundh raha hoon ==="
+
+                    # GitHub API se purane package versions list karo
+                    # aur 'latest' tag wala delete karo
+                    VERSIONS=$(curl -s \
+                        -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                        -H "Accept: application/vnd.github+json" \
+                        "https://api.github.com/user/packages/container/${RPM_NAME}/versions")
+
+                    # Latest tag wale version ka ID nikalo
+                    OLD_VERSION_ID=$(echo "${VERSIONS}" | \
+                        python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for v in data:
+    tags = v.get('metadata', {}).get('container', {}).get('tags', [])
+    if 'latest' in tags:
+                            print(v['id'])
+                            break
+" 2>/dev/null || echo "")
+
+                    if [ -n "${OLD_VERSION_ID}" ] && [ "${OLD_VERSION_ID}" != "null" ]; then
+                        echo "Purana latest image delete ho raha hai (ID: ${OLD_VERSION_ID})"
+                        curl -s -X DELETE \
+                            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                            -H "Accept: application/vnd.github+json" \
+                            "https://api.github.com/user/packages/container/${RPM_NAME}/versions/${OLD_VERSION_ID}"
+                        echo "Purana image delete ho gaya."
+                    else
+                        echo "Koi purana latest image nahi mila, skip kar raha hoon."
+                    fi
+                '''
+            }
+        }
+
+        // ── Stage 9: Naya image GHCR pe push karo ────────────────
+        stage('Push Image to GHCR') {
+            steps {
+                sh '''
+                    RPM_VER=$(cat /tmp/rpm_version.txt)
+
+                    echo "=== GHCR pe push ho raha hai ==="
+                    docker push "${IMAGE_NAME}:${RPM_VER}"
+                    docker push "${IMAGE_NAME}:latest"
+                    echo "Push complete: ${IMAGE_NAME}:${RPM_VER} aur :latest"
+                '''
+            }
+        }
+
+        // ── Stage 10: Local cleanup ───────────────────────────────
+        stage('Cleanup') {
+            steps {
+                sh '''
+                    RPM_VER=$(cat /tmp/rpm_version.txt)
+                    docker rmi "${IMAGE_NAME}:${RPM_VER}" || true
+                    docker rmi "${IMAGE_NAME}:latest"    || true
+                    docker logout ${GHCR_REGISTRY}       || true
+                    rm -f /tmp/rpm_version.txt /tmp/Dockerfile.rpm
+                    echo "Local cleanup ho gaya."
+                '''
+            }
+        }
+    }
+
+    // ── Post actions ─────────────────────────────────────────────
+    post {
+        success {
+            echo "✅ RPM build aur GHCR push successful!"
+        }
+        failure {
+            echo "❌ Pipeline fail hui. Upar ke logs dekho."
+            sh 'docker logout ${GHCR_REGISTRY} || true'
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
